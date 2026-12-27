@@ -408,11 +408,57 @@ def pull_market(info, stream, m, cache, ctx_errors, ts, include_backfill=False):
     candles = []
     try:
         fetch_start = start - HOUR if include_backfill else start
+        published = getattr(stream, "published_candles", None)
+        if published is None:
+            published = {}
+            try:
+                stream.published_candles = published
+            except AttributeError:
+                pass
+        previous_published = published.get(coin)
+        # On the first successful pull after startup, cover any existing paper
+        # position from its last contiguous monitored candle.
+        if previous_published is None:
+            try:
+                saved = json.loads((BASE / "paper_state.json").read_text())
+                for position in (saved.get("open_positions") or {}).values():
+                    if position.get("symbol") == coin:
+                        since = position.get("candle_coverage_ms", position.get("opened_ms"))
+                        if isinstance(since, (int, float)) and not isinstance(since, bool):
+                            since = int(since) // MINUTE * MINUTE
+                            fetch_start = min(fetch_start, max(since, end - 4990 * MINUTE))
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        if previous_published is not None and previous_published < fetch_start:
+            fetch_start = max(previous_published, end - 4990 * MINUTE)
+        # Include the current, still-forming minute for position protection.
+        # Volume and flow calculations below continue to use completed candles only.
         raw_candles = retry(lambda: info.post("/info", {
             "type": "candleSnapshot",
-            "req": {"coin": coin, "interval": "1m", "startTime": fetch_start, "endTime": end - 1},
+            "req": {"coin": coin, "interval": "1m", "startTime": fetch_start, "endTime": ts},
         }))
         all_candles = {c["t"]: c for c in raw_candles if fetch_start <= c["t"] < end}
+        monitor_start = fetch_start
+        if previous_published is not None and not include_backfill:
+            monitor_start = max(fetch_start, min(previous_published, end - 2 * MINUTE))
+        monitor_points = []
+        for c in sorted(raw_candles, key=lambda x: x["t"]):
+            if monitor_start <= c["t"] <= ts:
+                try:
+                    o, h, l, cl = (float(c[k]) for k in ("o", "h", "l", "c"))
+                except (KeyError, TypeError, ValueError):
+                    errors["candles_1m"] = "Invalid monitoring candle"
+                    continue
+                if not all(math.isfinite(v) and v > 0 for v in (o, h, l, cl)) or l > h:
+                    errors["candles_1m"] = "Invalid monitoring candle"
+                    continue
+                monitor_points.append([int(c["t"]), o, h, l, cl])
+        rec["candles_1m"] = {
+            "source": "Hyperliquid candleSnapshot 1m",
+            "symbol": coin,
+            "columns": ["open_time_ms", "open", "high", "low", "close"],
+            "points": monitor_points,
+        }
         candles = [all_candles[t] for t in sorted(all_candles) if start <= t < end]
         vol = sum(float(c["v"]) for c in candles)
         rec["volume_1h"] = vol
@@ -440,11 +486,11 @@ def pull_market(info, stream, m, cache, ctx_errors, ts, include_backfill=False):
                 if any(c is None for c in window):
                     continue
                 last = window[-1]
-                points.append([close_time, float(last["c"]), sum(float(c["v"]) for c in window), float(last["l"])])
+                points.append([close_time, float(last["c"]), sum(float(c["v"]) for c in window), float(last["l"]), float(last["h"])])
             rec["candle_backfill"] = {
                 "source": "Hyperliquid candleSnapshot 1m",
                 "symbol": coin,
-                "columns": ["close_time_ms", "close", "volume_1h", "low"],
+                "columns": ["close_time_ms", "close", "volume_1h", "low", "high"],
                 "points": points,
             }
     except Exception as e:
@@ -536,11 +582,15 @@ def main():
     args = ap.parse_args()
 
     BASE.mkdir(parents=True, exist_ok=True)
-    lockfile = open(BASE / "hl_poller.lock", "w")
+    lockfile = open(BASE / "hl_poller.lock", "a+")
     try:
         fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise SystemExit("Another hl_poller process is already running.")
+    lockfile.seek(0)
+    lockfile.truncate()
+    lockfile.write(str(os.getpid()) + "\n")
+    lockfile.flush()
 
     info = ReadOnlyInfo(websocket.MAINNET_API_URL, skip_ws=True, timeout=15)
     mapping, initial_cache, initial_errors = resolve(info)
@@ -628,6 +678,16 @@ def main():
                 os.fsync(f.fileno())
                 fcntl.flock(f, fcntl.LOCK_UN)
             atomic_json(LATEST, record)
+            published = getattr(stream, "published_candles", None)
+            if published is None:
+                published = stream.published_candles = {}
+            for market_data in markets.values():
+                block = market_data.get("candles_1m")
+                if isinstance(block, dict) and block.get("points") and not (market_data.get("errors") or {}).get("candles_1m"):
+                    # Re-publish the latest completed minute and the forming minute next time.
+                    published[block["symbol"]] = (ts // MINUTE) * MINUTE - MINUTE
+                elif market_data.get("symbol") and market_data["symbol"] not in published:
+                    published[market_data["symbol"]] = (ts // MINUTE) * MINUTE - HOUR
             try:
                 stream.save()
             except Exception as e:

@@ -4,6 +4,8 @@ import argparse
 import fcntl
 import json
 import os
+import shlex
+import tempfile
 import signal
 import subprocess
 import sys
@@ -57,33 +59,208 @@ def parse_timestamp(data, service):
     return d.timestamp()
 
 
-def processes(service):
-    script = SERVICES[service]["script"]
-    found = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
+def proc_info(pid):
+    """Return command arguments, working directory, and a process identity."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    proc = Path(f"/proc/{pid}")
+    try:
+        raw = (proc / "cmdline").read_bytes()
+        stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        if stat[0] == "Z":
+            return None
+        args = [x.decode(errors="replace") for x in raw.split(b"\0") if x]
         try:
-            args = [x.decode(errors="replace") for x in (entry / "cmdline").read_bytes().split(b"\0") if x]
-            if len(args) < 2 or not Path(args[0]).name.startswith("python"):
+            cwd = os.readlink(proc / "cwd")
+        except OSError:
+            cwd = None
+        if args:
+            return {"args": args, "cwd": cwd, "identity": stat[19]}
+    except (OSError, IndexError):
+        pass
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat=", "-o", "args="],
+            text=True, capture_output=True, timeout=5,
+        )
+        line = result.stdout.strip()
+        if result.returncode or not line:
+            return None
+        parts = line.split(None, 1)
+        if len(parts) < 2 or parts[0].startswith("Z"):
+            return None
+        return {"args": shlex.split(parts[1]), "cwd": None, "identity": None}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def matches(pid, service):
+    info = proc_info(pid)
+    if not info:
+        return False
+    args = info["args"]
+    if len(args) < 2 or not Path(args[0]).name.startswith("python"):
+        return False
+    rest = args[1:]
+    while rest and rest[0] in ("-u", "-B", "-S", "-E", "-s"):
+        rest = rest[1:]
+    if not rest or rest[0].startswith("-"):
+        return False
+    if "--replay" in rest[1:]:
+        return False
+    candidate = Path(rest[0])
+    if not candidate.is_absolute():
+        if not info["cwd"]:
+            return False
+        candidate = Path(info["cwd"]) / candidate
+    try:
+        return candidate.resolve() == (ROOT / SERVICES[service]["script"]).resolve()
+    except OSError:
+        return False
+
+
+def lock_path(service):
+    return BASE / (Path(SERVICES[service]["script"]).stem + ".lock")
+
+
+def pid_path(service):
+    return BASE / (Path(SERVICES[service]["script"]).stem + ".pid")
+
+
+def recorded_pids(service):
+    found = []
+    for path in (lock_path(service), pid_path(service)):
+        try:
+            if path.is_symlink():
                 continue
-            stat = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-            if stat[0] == "Z":
-                continue
-            # Ignore Python -c commands; only match the executed script argument.
-            rest = args[1:]
-            while rest and rest[0] in ("-u", "-B", "-S", "-E", "-s"):
-                rest = rest[1:]
-            if not rest:
-                continue
-            candidate = Path(rest[0])
-            if not candidate.is_absolute():
-                candidate = Path(os.readlink(entry / "cwd")) / candidate
-            if candidate.resolve() == (ROOT / script).resolve():
-                found.append(int(entry.name))
-        except (OSError, ValueError, IndexError):
+            text = path.read_text().strip()
+            if text.isdigit():
+                pid = int(text)
+                if pid > 1 and pid not in found:
+                    found.append(pid)
+        except OSError:
             continue
-    return sorted(found)
+    return found
+
+
+def discovered(service):
+    """Read-only discovery, used to avoid duplicate starts. Never used alone to send signals."""
+    found = []
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.name.isdigit():
+            pid = int(entry.name)
+            try:
+                # Cheap filter before inspecting process details.
+                raw = (entry / "cmdline").read_bytes()
+                if SERVICES[service]["script"].encode() not in raw:
+                    continue
+            except OSError:
+                continue
+            if matches(pid, service):
+                found.append(pid)
+    if not entries:
+        try:
+            result = subprocess.run(["ps", "-eo", "pid="], text=True, capture_output=True, timeout=5)
+            for line in result.stdout.splitlines():
+                if line.strip().isdigit() and matches(int(line.strip()), service):
+                    found.append(int(line.strip()))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return sorted(set(found))
+
+
+def legacy_lock_holders(service):
+    """Older pollers held this project's lock without writing their PID into it."""
+    lock = lock_path(service)
+    try:
+        target = lock.stat()
+    except OSError:
+        return []
+    holders = []
+    for pid in discovered(service):
+        try:
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                try:
+                    st = fd.stat()
+                    if (st.st_dev, st.st_ino) != (target.st_dev, target.st_ino):
+                        continue
+                    info = Path(f"/proc/{pid}/fdinfo/{fd.name}").read_text()
+                    if "FLOCK" in info and "WRITE" in info:
+                        holders.append(pid)
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return holders
+
+
+def owned(service):
+    return sorted(pid for pid in recorded_pids(service) if matches(pid, service))
+
+
+def processes(service):
+    return sorted(set(owned(service)) | set(discovered(service)))
+
+
+def write_pid(service, pid):
+    BASE.mkdir(parents=True, exist_ok=True)
+    path = pid_path(service)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(BASE))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(str(pid) + "\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def adopt_legacy(service):
+    holders = legacy_lock_holders(service)
+    current = owned(service)
+    for pid in holders:
+        if pid not in current:
+            write_pid(service, pid)
+            current.append(pid)
+    return owned(service)
+
+
+def send_owned(service, pid, sig, identity=None):
+    """Signal only a recorded PID whose executable script still belongs to this project."""
+    if pid not in recorded_pids(service) or not matches(pid, service):
+        return False
+    info = proc_info(pid)
+    if info is None or (identity is not None and info["identity"] != identity):
+        return False
+    fd = None
+    try:
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                return False
+            except OSError:
+                fd = None
+        if pid not in recorded_pids(service) or not matches(pid, service):
+            return False
+        again = proc_info(pid)
+        if again is None or again["identity"] != info["identity"]:
+            return False
+        if fd is not None:
+            signal.pidfd_send_signal(fd, sig)
+        else:
+            os.kill(pid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def inspect(service):
@@ -106,22 +283,39 @@ def inspect(service):
 
 
 def stop(service):
-    for pid in processes(service):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+    pids = adopt_legacy(service)
+    active = {}
+    for pid in pids:
+        info = proc_info(pid)
+        if info and send_owned(service, pid, signal.SIGTERM, info["identity"]):
+            active[pid] = info["identity"]
+
+    def running(pid):
+        info = proc_info(pid)
+        return bool(info and info["identity"] == active[pid] and matches(pid, service))
+
     deadline = time.time() + 15
     while time.time() < deadline:
-        if not processes(service):
-            return
-        time.sleep(0.5)
-    for pid in processes(service):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    time.sleep(0.5)
+        if not any(running(pid) for pid in active):
+            break
+        time.sleep(0.2)
+    for pid, identity in active.items():
+        if running(pid):
+            send_owned(service, pid, signal.SIGKILL, identity)
+    deadline = time.time() + 3
+    while time.time() < deadline and any(running(pid) for pid in active):
+        time.sleep(0.1)
+    remaining = processes(service)
+    if remaining:
+        raise RuntimeError(f"{service}: process(es) still running and not stopped: {remaining}; "
+                           "only verified PIDs recorded in this project's lock/PID files may be stopped")
+    path = pid_path(service)
+    try:
+        text = path.read_text().strip()
+        if not text or not text.isdigit() or int(text) in active or not matches(int(text), service):
+            path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def start(service):
@@ -130,12 +324,14 @@ def start(service):
         return existing[0]
     cfg = SERVICES[service]
     python = PYTHON if Path(PYTHON).exists() else sys.executable
+    BASE.mkdir(parents=True, exist_ok=True)
     with (BASE / cfg["log"]).open("a") as log:
         proc = subprocess.Popen(
             [python, "-u", str(ROOT / cfg["script"]), *cfg["args"]],
             cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True, close_fds=True,
         )
+    write_pid(service, proc.pid)
     return proc.pid
 
 
@@ -210,9 +406,33 @@ def main():
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Read-only health check (default)")
     mode.add_argument("--repair", action="store_true", help="Restart only unhealthy services after a grace period")
+    mode.add_argument("--restart", choices=("poller", "engine", "all"), help="Restart this project's recorded services")
+    mode.add_argument("--stop", choices=("poller", "engine", "all"), help="Stop this project's recorded services")
     ap.add_argument("--grace", type=float, default=90)
     a = ap.parse_args()
     BASE.mkdir(parents=True, exist_ok=True)
+    if a.restart or a.stop:
+        selected = a.restart or a.stop
+        names = ["engine", "poller"] if selected == "all" else [selected]
+        BASE.mkdir(parents=True, exist_ok=True)
+        with (BASE / "fund_watchdog.lock").open("a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(json.dumps({"error": "another watchdog operation is running"}))
+                return 1
+            try:
+                for name in names:
+                    stop(name)
+                result = {}
+                if a.restart:
+                    for name in reversed(names):
+                        result[name] = start(name)
+                print(json.dumps({"action": "restart" if a.restart else "stop", "services": names, "pids": result}))
+            except RuntimeError as ex:
+                print(json.dumps({"error": str(ex)}))
+                return 1
+        return 0
     if a.repair:
         with (BASE / "fund_watchdog.lock").open("a+") as lock:
             try:

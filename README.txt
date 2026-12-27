@@ -40,8 +40,75 @@ python3 ~/hl-paper-fund-termux/fund_watchdog.py --check
 python3 ~/hl-paper-fund-termux/fund_watchdog.py --repair
 
 Notes:
-- Start stops the previous hl_poller and hl_fund tmux sessions before launching.
+- Start and stop affect only this project's verified processes and its own hl_fund tmux session.
+- Other sessions, including a separate hl_poller session, are left untouched.
 - A fresh install must observe each market live for 60 minutes before opening paper trades.
 - Re-extracting this bundle keeps your existing data/ directory.
 - This is a separate paper account; it does not copy or stop the fund running on another computer.
 - After rebooting the phone, run the start command again.
+
+Risk configuration:
+Create data/risk_config.json to set persistent limits. Example:
+{
+  "max_leverage": 10.0,
+  "max_risk_dollars": 0.0,
+  "max_risk_pct": 3.0,
+  "stop_pct": 0.003,
+  "taker_fee_bps": 3.5,
+  "slippage_bps": 1.0
+}
+max_leverage cannot exceed 10. max_risk_dollars=0 disables the dollar cap.
+max_risk_pct limits the price loss to the stop as a percentage of equity.
+The dollar cap includes fees and slippage. Environment variables use the
+HL_FUND_ prefix (for example HL_FUND_MAX_LEVERAGE=3). Command-line flags override
+environment variables, which override JSON. Restart after changing configuration.
+
+Run tests:
+cd ~/hl-paper-fund-termux && python3 -S -m unittest discover -s tests -v
+
+Isolated historical replay:
+python3 ~/hl-paper-fund-termux/paper_fund_engine.py --replay
+
+Risk configuration:
+Create data/risk_config.json to set persistent limits. Example:
+{
+  "max_leverage": 10.0,
+  "max_risk_dollars": 0.0,
+  "max_risk_pct": 3.0,
+  "stop_pct": 0.003,
+  "taker_fee_bps": 3.5,
+  "slippage_bps": 1.0
+}
+max_leverage cannot exceed 10. max_risk_dollars=0 disables the dollar cap.
+max_risk_pct limits the price loss to the stop as a percentage of equity.
+The dollar cap includes fees and slippage. Environment variables use the
+HL_FUND_ prefix (for example HL_FUND_MAX_LEVERAGE=3). Command-line flags override
+environment variables, which override JSON. Restart after changing configuration.
+
+Run tests:
+cd ~/hl-paper-fund-termux && python3 -S -m unittest discover -s tests -v
+
+Isolated historical replay:
+python3 ~/hl-paper-fund-termux/paper_fund_engine.py --replay
+
+Risk configuration:
+Create data/risk_config.json to set persistent limits. Example:
+{
+  "max_leverage": 10.0,
+  "max_risk_dollars": 0.0,
+  "max_risk_pct": 3.0,
+  "stop_pct": 0.003,
+  "taker_fee_bps": 3.5,
+  "slippage_bps": 1.0
+}
+max_leverage cannot exceed 10. max_risk_dollars=0 disables the dollar cap.
+max_risk_pct limits the price loss to the stop as a percentage of equity.
+The dollar cap includes fees and slippage. Environment variables use the
+HL_FUND_ prefix (for example HL_FUND_MAX_LEVERAGE=3). Command-line flags override
+environment variables, which override JSON. Restart after changing configuration.
+
+Run tests:
+cd ~/hl-paper-fund-termux && python3 -S -m unittest discover -s tests -v
+
+Isolated historical replay:
+python3 ~/hl-paper-fund-termux/paper_fund_engine.py --replay

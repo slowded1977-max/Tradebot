@@ -129,6 +129,105 @@ def expectancy(p, win=WEIGHTED_WIN, loss=STOP_PCT):
     return p * win - (1.0 - p) * loss
 
 
+RISK_DEFAULTS = {
+    "max_leverage": 10.0,
+    "max_risk_dollars": 0.0,
+    "max_risk_pct": 3.0,
+    "stop_pct": 0.003,
+    "taker_fee_bps": 3.5,
+    "slippage_bps": 1.0,
+}
+
+
+def validate_risk(values=None):
+    if values is None:
+        values = {}
+    if not isinstance(values, dict):
+        raise ValueError("Risk configuration must be a JSON object")
+    values = dict(values)
+    if "mode" in values:
+        assert_paper(values.pop("mode"))
+    unknown = set(values) - set(RISK_DEFAULTS)
+    if unknown:
+        raise ValueError("Unknown risk configuration: " + ", ".join(sorted(unknown)))
+    cfg = dict(RISK_DEFAULTS)
+    for k, v in values.items():
+        if k == "max_risk_pct" and (v is None or (isinstance(v, str) and v.lower() in ("none", "disabled"))):
+            cfg[k] = None
+            continue
+        if k == "max_risk_dollars" and v is None:
+            cfg[k] = 0.0
+            continue
+        x = num(v)
+        if x is None:
+            raise ValueError(f"{k} must be a finite number")
+        cfg[k] = x
+    if not 0 < cfg["max_leverage"] <= MAX_LEVERAGE:
+        raise ValueError("max_leverage must be greater than 0 and no more than 10")
+    if cfg["max_risk_dollars"] < 0:
+        raise ValueError("max_risk_dollars must be 0 (disabled) or a positive dollar amount")
+    if cfg["max_risk_pct"] is not None and not 0 <= cfg["max_risk_pct"] <= 100:
+        raise ValueError("max_risk_pct must be between 0 and 100")
+    if not 0 < cfg["stop_pct"] < 1:
+        raise ValueError("stop_pct must be a fraction greater than 0 and less than 1 (0.003 = 0.3%)")
+    for k in ("taker_fee_bps", "slippage_bps"):
+        if not 0 <= cfg[k] < 10000:
+            raise ValueError(f"{k} must be at least 0 and less than 10000")
+    return cfg
+
+
+def load_risk_config(path=None, overrides=None, environ=None):
+    """Defaults < JSON file < HL_FUND_* environment < explicit CLI flags."""
+    env = os.environ if environ is None else environ
+    explicit = path if path is not None else env.get("HL_FUND_CONFIG")
+    file = Path(explicit).expanduser() if explicit else BASE / "risk_config.json"
+    values = {}
+    if explicit or file.exists():
+        with file.open() as f:
+            values = json.load(f)
+        if not isinstance(values, dict):
+            raise ValueError(f"Risk configuration {file} must be a JSON object")
+    for k in RISK_DEFAULTS:
+        name = "HL_FUND_" + k.upper()
+        if name in env:
+            values[k] = env[name]
+    if "HL_FUND_MODE" in env:
+        assert_paper(env["HL_FUND_MODE"])
+    for k, v in (overrides or {}).items():
+        if v is not None:
+            values[k] = v
+    return validate_risk(values)
+
+
+def cost_breakdown(cfg):
+    fee = cfg["taker_fee_bps"] / 10000.0
+    slip = cfg["slippage_bps"] / 10000.0
+    stop = cfg["stop_pct"]
+    result = {"units": "fraction of entry notional", "entry_fee": fee, "entry_slippage": slip}
+    for label, move in (("win", WEIGHTED_WIN), ("loss", -stop)):
+        result[label + "_exit_fee"] = fee * (1.0 + move)
+        result[label + "_exit_slippage"] = slip * (1.0 + move)
+        result[label + "_round_trip_fees"] = fee + result[label + "_exit_fee"]
+        result[label + "_round_trip_slippage"] = slip + result[label + "_exit_slippage"]
+        result[label + "_total_cost"] = result[label + "_round_trip_fees"] + result[label + "_round_trip_slippage"]
+    return result
+
+
+def net_expectancy(p, cfg):
+    costs = cost_breakdown(cfg)
+    gross = expectancy(p, WEIGHTED_WIN, cfg["stop_pct"])
+    net_win = WEIGHTED_WIN - costs["win_total_cost"]
+    net_loss = cfg["stop_pct"] + costs["loss_total_cost"]
+    net = p * net_win - (1.0 - p) * net_loss
+    return {
+        "E": gross, "E_gross": gross, "E_net": net, "E_after_estimated_fees": net,
+        "p": p, "win": WEIGHTED_WIN, "loss": cfg["stop_pct"],
+        "net_win": net_win, "net_loss": net_loss,
+        "estimated_round_trip_fees": 2 * cfg["taker_fee_bps"] / 10000.0,
+        "costs": costs,
+    }
+
+
 def atomic_json(path, obj):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -211,6 +310,71 @@ def buyer_flow(d):
     return None, None
 
 
+def monitoring_candles(d, symbol, ts):
+    """Collect live and backfilled 1-minute ranges known at this snapshot."""
+    candles = {}
+    invalid = 0
+
+    def add(start, low, high, source):
+        nonlocal invalid
+        start = num(start)
+        if start is None:
+            invalid += 1
+            return
+        start = int(start)
+        if start > ts:
+            invalid += 1
+            return
+        lo, hi = positive(low), positive(high)
+        if lo is None and hi is None:
+            invalid += 1
+            return
+        if lo is not None and hi is not None and lo > hi:
+            invalid += 1
+            return
+        old = candles.get(start)
+        if old:
+            if old["low"] is not None:
+                lo = old["low"] if lo is None else min(lo, old["low"])
+            if old["high"] is not None:
+                hi = old["high"] if hi is None else max(hi, old["high"])
+        candles[start] = {"low": lo, "high": hi, "source": source}
+
+    for field in ("candle_backfill", "candles_1m"):
+        block = d.get(field)
+        if block is None:
+            continue
+        if not isinstance(block, dict) or block.get("symbol") != symbol or block.get("source") != "Hyperliquid candleSnapshot 1m":
+            invalid += 1
+            continue
+        points = block.get("points")
+        if not isinstance(points, list):
+            invalid += 1
+            continue
+        for row in points:
+            if not isinstance(row, (list, tuple)):
+                invalid += 1
+                continue
+            if field == "candles_1m":
+                # [open_time_ms, open, high, low, close]
+                if len(row) < 5:
+                    invalid += 1
+                    continue
+                add(row[0], row[3], row[2], "candle_1m")
+            else:
+                # Legacy backfill: [close_time_ms, close, volume_1h, low, high?]
+                if len(row) < 4:
+                    continue
+                close = num(row[0])
+                if close is None:
+                    invalid += 1
+                    continue
+                if close > ts:
+                    continue
+                add(close - MINUTE, row[3], row[4] if len(row) > 4 else None, "backfill")
+    return candles, invalid
+
+
 class PipelineError(ValueError):
     pass
 
@@ -290,6 +454,7 @@ class FeedTailer:
             "agent", "symbol", "status", "errors", "mid_price", "volume_1h",
             "buy_volume_1h", "sell_volume_1h", "buy_volume_recent", "sell_volume_recent",
             "buyer_share", "funding", "open_interest", "max_leverage", "taker_flow", "candle_backfill",
+            "mark_price", "candles_1m", "monitor_trades",
         )
         compact = {}
         for m in MARKETS:
@@ -658,19 +823,22 @@ class Guard(Stage):
         if s is None or s <= 0.70 or s > 1:
             return self.kill(idea, "Signal does not exceed 0.70")
         p, basis = self.estimate(s, m)
-        ev = expectancy(p)
-        calc = {
-            "E": ev, "p": p, "win": WEIGHTED_WIN, "loss": STOP_PCT,
-            "probability_basis": basis,
-            "estimated_round_trip_fees": 2 * TAKER_FEE,
-            "E_after_estimated_fees": ev - 2 * TAKER_FEE,
-        }
+        calc = net_expectancy(p, e.risk)
+        ev = expectancy(p, WEIGHTED_WIN, e.risk["stop_pct"])
+        calc["E"] = calc["E_gross"] = ev
+        calc["probability_basis"] = basis
+        net = calc["E_net"]
         violation = e.entry_violation(m, idea)
         if violation:
             return self.kill(idea, violation, **calc)
         if not math.isfinite(ev) or ev <= 0:
-            return self.kill(idea, f"E={ev:.8f} <= 0; p={p:.6f}; win={WEIGHTED_WIN:.6f}; loss={STOP_PCT:.6f}", **calc)
-        e.scribe.log(m, self.name, "PASS", f"E={ev:.8f} > 0; p={p:.6f}; win={WEIGHTED_WIN:.6f}; loss={STOP_PCT:.6f}", "PASS", idea_id=idea["id"], **calc)
+            return self.kill(idea, f"E={ev:.8f} <= 0; E_net={net:.8f}; p={p:.6f}; win={WEIGHTED_WIN:.6f}; loss={e.risk['stop_pct']:.6f}",
+                             kill_code="NONPOSITIVE_GROSS_EXPECTANCY", **calc)
+        if not math.isfinite(net) or net <= 0:
+            return self.kill(idea, f"E_net={net:.8f} <= 0 after fees and slippage; gross E={ev:.8f}; p={p:.6f}",
+                             kill_code="NONPOSITIVE_NET_EXPECTANCY", **calc)
+        e.scribe.log(m, self.name, "PASS", f"E_net={net:.8f} > 0 after fees and slippage; gross E={ev:.8f}; p={p:.6f}",
+                     "PASS", idea_id=idea["id"], **calc)
         return self.advance(idea, {"result": "PASS", **calc})
 
 
@@ -803,6 +971,40 @@ class Judge(Stage):
 class Banker(Stage):
     name = "BANKER"
 
+    def sizing(self, m):
+        e = self.e
+        cfg = validate_risk(e.risk)
+        d = e.current["markets"].get(m) or {}
+        balance = e.equity()
+        market_max = positive(d.get("max_leverage"))
+        leverage = min(MAX_LEVERAGE, cfg["max_leverage"])
+        if market_max:
+            leverage = min(leverage, market_max)
+        closed = e.state["closed_trades"]
+        if closed and closed[-1]["net_pnl"] < 0:
+            leverage = min(leverage, closed[-1]["leverage"])
+        if not math.isfinite(balance) or balance <= 0:
+            return {"notional": 0.0, "leverage": 0.0, "balance": balance, "limits": {}}
+        costs = cost_breakdown(cfg)
+        loss_fraction = cfg["stop_pct"] + costs["loss_total_cost"]
+        limits = {
+            "balance_x_leverage": balance * leverage,
+            # Default 3% corresponds to 10x leverage and a 0.30% price stop.
+            "max_risk_pct": None if cfg["max_risk_pct"] is None else balance * (cfg["max_risk_pct"] / 100.0) / cfg["stop_pct"],
+            "max_risk_dollars": cfg["max_risk_dollars"] / loss_fraction if cfg["max_risk_dollars"] > 0 else None,
+        }
+        notional = min(v for v in limits.values() if v is not None)
+        if not math.isfinite(notional) or notional <= 0:
+            notional = 0.0
+        return {
+            "notional": notional,
+            "leverage": notional / balance,
+            "balance": balance,
+            "limits": limits,
+            "stop_loss_dollars": notional * cfg["stop_pct"],
+            "stop_loss_with_costs_dollars": notional * loss_fraction,
+        }
+
     def write_ticket(self, idea, actor=None):
         self.check(idea, 3, actor)
         e = self.e
@@ -815,14 +1017,20 @@ class Banker(Stage):
         d = e.current["markets"][m]
         entry = positive(d.get("mid_price"))
         balance = e.equity()
-        if entry is None or balance <= 0:
+        if entry is None or not math.isfinite(balance) or balance <= 0:
             return self.kill(idea, "Invalid entry price or paper balance")
-        market_max = positive(d.get("max_leverage"))
-        leverage = min(MAX_LEVERAGE, market_max) if market_max else MAX_LEVERAGE
-        closed = e.state["closed_trades"]
-        if closed and closed[-1]["net_pnl"] < 0:
-            leverage = min(leverage, closed[-1]["leverage"])
-        notional = balance * leverage
+        probability = num(idea["decisions"].get("GUARD", {}).get("p"))
+        if probability is None or not 0 <= probability <= 1:
+            return self.kill(idea, "Missing GUARD probability")
+        calc = net_expectancy(probability, e.risk)
+        if not math.isfinite(calc["E_net"]) or calc["E_net"] <= 0:
+            return self.kill(idea, "Net expectancy is no longer positive after fees and slippage",
+                             kill_code="NONPOSITIVE_NET_EXPECTANCY", **calc)
+        sizing = self.sizing(m)
+        notional = sizing["notional"]
+        leverage = sizing["leverage"]
+        if notional <= 0 or leverage <= 0 or notional / entry <= 0:
+            return self.kill(idea, "Effective paper order size is zero or negative", sizing=sizing)
         self.advance(idea, {"result": "TICKET"})
         ticket = {
             "ticket_id": uuid.uuid4().hex,
@@ -838,7 +1046,12 @@ class Banker(Stage):
             "margin": balance,
             "notional_size": notional,
             "quantity": notional / entry,
-            "stop_price": entry * (1.0 - STOP_PCT),
+            "stop_price": entry * (1.0 - e.risk["stop_pct"]),
+            "stop_pct": e.risk["stop_pct"],
+            "risk_config": dict(e.risk),
+            "probability": probability,
+            "expectancy": calc,
+            "sizing": sizing,
             "take_profit_tranches": [
                 {"index": i + 1, "fraction": f, "target_pct": t, "price": entry * (1.0 + t)}
                 for i, (f, t) in enumerate(TP_PLAN)
@@ -916,17 +1129,28 @@ class Sniper(Stage):
                 raise PipelineError("Invalid ticket price, size, leverage, or stop")
             if abs(live / entry - 1.0) > PRICE_TOLERANCE or live <= stop:
                 raise PipelineError("Live price differs from ticket entry beyond tolerance")
-            if not same(stop, entry * (1 - STOP_PCT)):
-                raise PipelineError("Rule #2: stop must be exactly 0.30% below entry")
+            if not same(stop, entry * (1 - e.risk["stop_pct"])):
+                raise PipelineError(f"Rule #2: stop must be exactly {e.risk['stop_pct']:.4%} below entry")
             violation = e.entry_violation(m, ticket)
             if violation:
                 raise PipelineError(violation)
             balance = e.equity()
-            if lev > MAX_LEVERAGE or balance <= 0:
+            if lev > min(MAX_LEVERAGE, e.risk["max_leverage"]) or not math.isfinite(balance) or balance <= 0:
                 raise PipelineError("Leverage or balance is invalid")
             market_max = positive(d.get("max_leverage"))
             if market_max and lev > market_max:
                 raise PipelineError("Leverage exceeds market maximum")
+            sizing = e.banker.sizing(m)
+            if sizing["notional"] <= 0 or size > sizing["notional"] * (1 + 1e-9):
+                raise PipelineError("Ticket exceeds configured leverage or risk limits")
+            if ticket.get("risk_config") != e.risk:
+                raise PipelineError("Risk configuration changed after BANKER issued the ticket")
+            probability = num(ticket.get("probability"))
+            if probability is None or not 0 <= probability <= 1:
+                raise PipelineError("Ticket has no valid GUARD probability")
+            calc = net_expectancy(probability, e.risk)
+            if not math.isfinite(calc["E_net"]) or calc["E_net"] <= 0:
+                raise PipelineError("Net expectancy after fees and slippage is not positive")
             if not same(ticket["balance"], balance) or not same(size, balance * lev):
                 raise PipelineError("Ticket size does not match current whole paper balance")
             if not same(qty, size / entry) or not same(ticket["margin"], balance):
@@ -948,7 +1172,10 @@ class Sniper(Stage):
         except (PipelineError, PermissionError, KeyError, TypeError, ValueError, ZeroDivisionError) as ex:
             return self.alert(ticket, str(ex))
 
-        fee = size * TAKER_FEE
+        fee_rate = e.risk["taker_fee_bps"] / 10000.0
+        slip_rate = e.risk["slippage_bps"] / 10000.0
+        fee = size * fee_rate
+        slippage = size * slip_rate
         pipeline = list(ticket["pipeline"]) + ["SNIPER"]
         position = {
             "trade_id": tid,
@@ -971,14 +1198,19 @@ class Sniper(Stage):
             "opened_ms": ts,
             "entry_fee": fee,
             "fees": fee,
+            "entry_slippage": slippage,
+            "slippage": slippage,
+            "taker_fee_rate": fee_rate,
+            "slippage_rate": slip_rate,
             "realized_gross_pnl": 0.0,
-            "realized_net_pnl": -fee,
+            "realized_net_pnl": -fee - slippage,
             "unrealized_pnl": 0.0,
             "pipeline": pipeline + ["SCRIBE"],
         }
         e.state["fixed_stops"][tid] = stop
-        e.state["cash"] -= fee
+        e.state["cash"] -= fee + slippage
         e.state["fees_paid"] += fee
+        e.state["slippage_paid"] = e.state.get("slippage_paid", 0.0) + slippage
         e.state["open_positions"][m] = position
         e.state["counters"]["trades"] += 1
         del e.issued[tid]
@@ -986,7 +1218,7 @@ class Sniper(Stage):
         e.mark(m, live)
         e.scribe.log(m, "SNIPER", "OPEN", "Verified BANKER ticket and opened simulated long", "FILLED",
                      trade_id=tid, side="LONG", price=entry, quantity=qty, notional_size=size,
-                     leverage=lev, stop_price=stop, fee=fee)
+                     leverage=lev, stop_price=stop, fee=fee, slippage=slippage)
         e.scribe.log(m, "SCRIBE", "TRADE_RECORDED", "Completed all six pipeline stages", "RECORDED",
                      trade_id=tid, pipeline=position["pipeline"])
         e.state["markets"][m].update(status="OPEN", reason="Paper position opened")
@@ -1006,29 +1238,43 @@ class Sniper(Stage):
     def move_stop(self, market, new_stop):
         return self.alert({"market": market}, "Rule #2: never move a stop")
 
-    def _close_piece(self, m, qty, price, event, reason, tranche=None):
+    def _close_piece(self, m, qty, price, event, reason, tranche=None, trigger=None):
         e = self.e
         p = e.state["open_positions"][m]
         qty = min(qty, p["remaining_quantity"])
+        fixed = e.state["fixed_stops"].get(p["trade_id"], p["original_stop_price"])
+        if event == "STOP_OUT":
+            price = fixed
+            qty = p["remaining_quantity"]
         gross = qty * (price - p["entry_price"])
-        fee = qty * price * TAKER_FEE
+        fee_rate = p.get("taker_fee_rate", e.risk["taker_fee_bps"] / 10000.0)
+        slip_rate = p.get("slippage_rate", 0.0)
+        fee = qty * price * fee_rate
+        slippage = qty * price * slip_rate
         allocated_entry_fee = p["entry_fee"] * (qty / p["quantity"])
-        net = gross - fee - allocated_entry_fee
+        allocated_entry_slippage = p.get("entry_slippage", 0.0) * (qty / p["quantity"])
+        net = gross - fee - allocated_entry_fee - slippage - allocated_entry_slippage
         p["remaining_quantity"] -= qty
         p["realized_gross_pnl"] += gross
         p["realized_net_pnl"] += net
         p["fees"] += fee
-        e.state["cash"] += gross - fee
+        p["slippage"] = p.get("slippage", 0.0) + slippage
+        e.state["cash"] += gross - fee - slippage
         e.state["gross_realized_pnl"] += gross
         e.state["fees_paid"] += fee
+        e.state["slippage_paid"] = e.state.get("slippage_paid", 0.0) + slippage
         if tranche is not None:
             tranche["filled"] = True
+        details = {}
+        if trigger is not None:
+            details["trigger"] = copy.deepcopy(trigger)
         e.scribe.log(m, "SNIPER", event, reason, "CLOSED" if p["remaining_quantity"] <= p["quantity"] * 1e-10 else "PARTIAL",
                      trade_id=p["trade_id"], price=price, quantity=qty,
                      remaining_quantity=max(0.0, p["remaining_quantity"]),
                      gross_pnl=gross, exit_fee=fee, allocated_entry_fee=allocated_entry_fee,
-                     net_pnl=net, stop_price=p["original_stop_price"],
-                     tranche=tranche["index"] if tranche else None)
+                     exit_slippage=slippage, allocated_entry_slippage=allocated_entry_slippage,
+                     net_pnl=net, stop_price=fixed,
+                     tranche=tranche["index"] if tranche else None, **details)
         if p["remaining_quantity"] <= p["quantity"] * 1e-10:
             p["remaining_quantity"] = 0.0
             p["unrealized_pnl"] = 0.0
@@ -1036,7 +1282,7 @@ class Sniper(Stage):
             p["closed_ms"] = e.current["timestamp_ms"]
             p["exit_reason"] = reason
             p["gross_pnl"] = p["realized_gross_pnl"]
-            p["net_pnl"] = p["realized_gross_pnl"] - p["fees"]
+            p["net_pnl"] = p["realized_gross_pnl"] - p["fees"] - p.get("slippage", 0.0)
             e.state["closed_trades"].append(copy.deepcopy(p))
             del e.state["open_positions"][m]
             c = e.state["counters"]
@@ -1061,16 +1307,57 @@ class Sniper(Stage):
                     }
             e.state["fixed_stops"].pop(p["trade_id"], None)
             e.scribe.log(m, "SCRIBE", "TRADE_CLOSED", reason, result, trade_id=p["trade_id"],
-                         gross_pnl=p["gross_pnl"], fees=p["fees"], net_pnl=p["net_pnl"],
+                         gross_pnl=p["gross_pnl"], fees=p["fees"], slippage=p.get("slippage", 0.0),
+                         net_pnl=p["net_pnl"],
                          cooldown_until=iso(e.state["cooldowns"][m]) if m in e.state["cooldowns"] else None)
+
+    def _apply_range(self, m, low, high, trigger):
+        """Apply one observation. A stop always wins over any take-profit in the same observation."""
+        e = self.e
+        p = e.state["open_positions"].get(m)
+        if p is None:
+            return
+        fixed = e.state["fixed_stops"].get(p["trade_id"], p["original_stop_price"])
+        if low is not None and low <= fixed:
+            both = high is not None and any(
+                not t["filled"] and high >= t["price"] for t in p["take_profit_tranches"]
+            )
+            trigger = dict(trigger, stop_and_take_profit_same_bar=bool(both and trigger["source"] != "tick"))
+            if trigger["source"] == "tick":
+                label = "mid" if trigger.get("field") == "mid_price" else "mark"
+                reason = f"Stop hit: {label} {low:.8g} <= fixed stop {fixed:.8g}"
+            elif trigger["source"] == "backfill":
+                reason = (f"Stop hit during feed gap: candle ending {iso(trigger['open_ms'] + MINUTE)} "
+                          f"low {low:.8g} <= fixed stop {fixed:.8g}")
+            else:
+                reason = (f"Stop hit intrabar: candle starting {iso(trigger['open_ms'])} "
+                          f"low {low:.8g} <= fixed stop {fixed:.8g}")
+            if trigger["stop_and_take_profit_same_bar"]:
+                reason += "; stop and take-profit in same candle, stop assumed first"
+            self._close_piece(m, p["remaining_quantity"], fixed, "STOP_OUT", reason, trigger=trigger)
+            return
+        if high is None:
+            return
+        for t in list(p["take_profit_tranches"]):
+            if t["filled"]:
+                continue
+            if high < t["price"]:
+                break
+            qty = p["remaining_quantity"] if t["index"] == len(p["take_profit_tranches"]) else p["quantity"] * t["fraction"]
+            source = "live tick" if trigger["source"] == "tick" else f"intrabar candle starting {iso(trigger['open_ms'])}"
+            self._close_piece(m, qty, t["price"], "TAKE_PROFIT",
+                              f"Take-profit tranche {t['index']} reached +{t['target_pct']:.2%} ({source})",
+                              t, trigger=trigger)
+            if m not in e.state["open_positions"]:
+                return
 
     def monitor(self):
         e = self.e
+        ts = e.current["timestamp_ms"]
         for m in list(e.state["open_positions"]):
             p = e.state["open_positions"][m]
             d = e.current["markets"].get(m) or {}
-            price = positive(d.get("mid_price"))
-            if price is None or d.get("symbol") != p["symbol"]:
+            if d.get("symbol") != p["symbol"]:
                 self.alert({"market": m}, "Cannot monitor paper position: missing price or symbol mismatch")
                 continue
             fixed = e.state["fixed_stops"].get(p["trade_id"], p["original_stop_price"])
@@ -1078,44 +1365,112 @@ class Sniper(Stage):
                 self.alert({"market": m}, "Rule #2: stop discrepancy detected; monitoring the original immutable stop")
                 p["stop_price"] = fixed
                 p["original_stop_price"] = fixed
-            e.mark(m, price)
-            bf = d.get("candle_backfill")
-            missed_stop = None
-            since = p.get("last_monitored_ms", p["opened_ms"])
-            if isinstance(bf, dict) and bf.get("symbol") == p["symbol"] and bf.get("source") == "Hyperliquid candleSnapshot 1m":
-                for row in bf.get("points") or []:
-                    if not isinstance(row, list) or len(row) < 4:
+
+            candles, invalid = monitoring_candles(d, p["symbol"], ts)
+            opened = p["opened_ms"]
+            seen = p.setdefault("monitored_candles", {})
+            for start in sorted(candles):
+                c = candles[start]
+                if start + MINUTE <= opened:
+                    continue
+                key = str(start)
+                previous = seen.get(key)
+                low, high = c["low"], c["high"]
+                if previous:
+                    if previous[0] is not None:
+                        low = previous[0] if low is None else min(low, previous[0])
+                    if previous[1] is not None:
+                        high = previous[1] if high is None else max(high, previous[1])
+                    if [low, high] == previous:
                         continue
-                    t, low = num(row[0]), positive(row[3])
-                    if t is None or low is None:
-                        continue
-                    # Only candles entirely after entry and not previously monitored.
-                    if t - MINUTE >= max(since, p["opened_ms"]) and t <= e.current["timestamp_ms"] and low <= fixed:
-                        missed_stop = (int(t), low)
-                        break
-            p["last_monitored_ms"] = e.current["timestamp_ms"]
-            if missed_stop is not None and price > fixed:
-                self._close_piece(m, p["remaining_quantity"], fixed, "STOP_OUT",
-                                  f"Stop hit during feed gap: candle ending {iso(missed_stop[0])} low {missed_stop[1]:.8g} <= fixed stop {fixed:.8g}")
-                continue
-            if price <= fixed:
-                self._close_piece(m, p["remaining_quantity"], price, "STOP_OUT",
-                                  f"Stop hit: mid {price:.8g} <= fixed stop {fixed:.8g}")
-                continue
-            # At most one tranche per snapshot, even if price gaps through several targets.
-            for t in p["take_profit_tranches"]:
-                if not t["filled"]:
-                    if price >= t["price"]:
-                        qty = p["remaining_quantity"] if t["index"] == len(TP_PLAN) else p["quantity"] * t["fraction"]
-                        self._close_piece(m, qty, price, "TAKE_PROFIT",
-                                          f"Take-profit tranche {t['index']} reached +{t['target_pct']:.2%}", t)
+                seen[key] = [low, high]
+                # The entry candle may contain pre-entry prices. Its low is still
+                # checked conservatively; take-profit credit requires a candle
+                # that began at or after entry, or a subsequent live tick.
+                tp_high = high
+                if start < opened:
+                    tp_high = c.get("post_entry_high")
+                    trades = d.get("monitor_trades")
+                    if isinstance(trades, list):
+                        post = []
+                        for row in trades:
+                            if isinstance(row, list) and len(row) >= 2:
+                                tt, px = num(row[0]), positive(row[1])
+                                if tt is not None and px is not None and opened < tt <= ts and start <= tt < start + MINUTE:
+                                    post.append(px)
+                        if post:
+                            tp_high = max(post)
+                trigger = {
+                    "source": c["source"], "open_ms": start, "low": low, "high": high,
+                    "partial": start + MINUTE > ts, "entry_candle": start < opened,
+                }
+                self._apply_range(m, low, tp_high, trigger)
+                if m not in e.state["open_positions"]:
                     break
+            if m not in e.state["open_positions"]:
+                continue
+
+            # Detect missing completed minutes without treating them as observed.
+            first_minute = (opened // MINUTE) * MINUTE
+            check_from = p.get("candle_coverage_ms", first_minute)
+            completed_end = (ts // MINUTE) * MINUTE
+            missing = []
+            cursor = check_from
+            while cursor < completed_end:
+                if str(cursor) not in seen:
+                    missing.append(cursor)
+                cursor += MINUTE
+                if len(missing) >= 10000:
+                    break
+            if candles:
+                # Keep checking missing minutes so a later backfill can fill them.
+                contiguous = check_from
+                while contiguous < completed_end and str(contiguous) in seen:
+                    contiguous += MINUTE
+                p["candle_coverage_ms"] = contiguous
+            if candles and missing:
+                # Log once for a continuing gap instead of every minute it grows.
+                signature = [missing[0]]
+                if p.get("last_missing_candles") != signature:
+                    e.scribe.log(m, "SNIPER", "MONITOR_GAP",
+                                 f"{len(missing)} completed 1-minute candle(s) unavailable; first missing {iso(missing[0])}",
+                                 "WARNING", trade_id=p["trade_id"], missing_count=len(missing),
+                                 first_missing=iso(missing[0]))
+                    p["last_missing_candles"] = signature
+            elif candles:
+                p.pop("last_missing_candles", None)
+            if invalid:
+                self.alert({"market": m}, f"Ignored {invalid} invalid or mismatched monitoring candle record(s)")
+
+            price = positive(d.get("mid_price"))
+            mark = positive(d.get("mark_price"))
+            ticks = [(field, value) for field, value in (("mid_price", price), ("mark_price", mark)) if value is not None]
+            if not ticks:
+                self.alert({"market": m}, "Cannot monitor paper position: missing price or symbol mismatch")
+            else:
+                lowest_field, lowest = min(ticks, key=lambda x: x[1])
+                highest = max(v for _, v in ticks)
+                if price is not None:
+                    e.mark(m, price)
+                else:
+                    e.mark(m, mark)
+                self._apply_range(m, lowest, highest, {
+                    "source": "tick", "field": lowest_field, "time_ms": ts,
+                    "mid_price": price, "mark_price": mark,
+                })
+            if m in e.state["open_positions"]:
+                p["last_monitored_ms"] = ts
+                # Bound persisted state while retaining enough history for late backfills.
+                if len(seen) > 3000:
+                    for key in sorted(seen, key=int)[:-3000]:
+                        del seen[key]
 
 
 class Engine:
     def __init__(self, feed=FEED, state=STATE, ledger=LEDGER, starting_balance=1000.0,
-                 replay=False, persist=True):
+                 replay=False, persist=True, risk=None):
         assert_paper()
+        self.risk = validate_risk(risk)
         self.feed = FeedTailer(feed)
         self.state_path = Path(state)
         self.ledger_path = Path(ledger)
@@ -1389,7 +1744,9 @@ class Engine:
         unrealized = sum(p["unrealized_pnl"] for p in s["open_positions"].values())
         s["unrealized_pnl"] = unrealized
         s["equity"] = s["cash"] + unrealized
-        s["net_realized_pnl"] = s["gross_realized_pnl"] - s["fees_paid"]
+        s["slippage_paid"] = s.get("slippage_paid", 0.0)
+        s["net_realized_pnl"] = s["gross_realized_pnl"] - s["fees_paid"] - s["slippage_paid"]
+        s["risk_config"] = dict(self.risk)
         reserved = sum(p["margin"] for p in s["open_positions"].values())
         s["available_cash"] = max(0.0, s["cash"] - reserved)
         s["updated_at"] = iso(self.clock if self.replay else wall_ms())
@@ -1464,6 +1821,257 @@ def replay_feed(path=FEED, starting_balance=1000.0):
     return e, events, len(records)
 
 
+def load_replay_candles(path):
+    with Path(path).open() as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict) or raw.get("source") != "Hyperliquid candleSnapshot 1m" or not isinstance(raw.get("markets"), dict):
+        raise ValueError("Candle file must contain Hyperliquid candleSnapshot 1m market data")
+    result = {}
+    for m, block in raw["markets"].items():
+        if m not in MARKETS or not isinstance(block, dict) or not isinstance(block.get("candles"), list):
+            raise ValueError(f"Invalid candle data for market {m}")
+        rows = []
+        for c in block["candles"]:
+            if isinstance(c, dict):
+                row = [c.get("t"), c.get("o"), c.get("h"), c.get("l"), c.get("c")]
+            elif isinstance(c, list) and len(c) >= 5:
+                row = list(c[:5])
+            else:
+                raise ValueError(f"Invalid candle row for {m}")
+            t = num(row[0])
+            vals = [positive(v) for v in row[1:]]
+            if t is None or any(v is None for v in vals) or vals[2] > vals[1]:
+                raise ValueError(f"Invalid candle values for {m}")
+            rows.append([int(t), *vals])
+        rows.sort(key=lambda x: x[0])
+        result[m] = {"symbol": block.get("symbol"), "candles": rows}
+    return result
+
+
+def historical_replay(path=FEED, candles_path=None, starting_balance=1000.0, risk=None):
+    """Replay recorded data through the full pipeline in a disposable account."""
+    cfg = validate_risk(risk)
+    external = load_replay_candles(candles_path) if candles_path else {}
+    violations = []
+
+    def violation(message):
+        violations.append(message)
+
+    with tempfile.TemporaryDirectory(prefix="hl-paper-replay-") as tmp:
+        tmpdir = Path(tmp)
+        state_path = tmpdir / "paper_state.json"
+        ledger_path = tmpdir / "scribe_ledger.jsonl"
+        e = Engine(feed=path, state=state_path, ledger=ledger_path,
+                   starting_balance=starting_balance, replay=True, persist=False, risk=cfg)
+        records = e.feed.read()
+        if not records:
+            raise ValueError("Replay feed contains no valid records")
+        cursors = {m: 0 for m in MARKETS}
+        attached = 0
+        events = []
+        ideas = {}
+        tickets = {}
+        active = {}
+        cooldowns = {}
+        last_closed = None
+
+        with ledger_path.open("w") as ledger:
+            for rec in records:
+                ts = rec["timestamp_ms"]
+                for m, block in external.items():
+                    d = rec["markets"].get(m)
+                    if not d or d.get("symbol") != block["symbol"]:
+                        continue
+                    rows = block["candles"]
+                    i = cursors[m]
+                    batch = []
+                    while i < len(rows) and rows[i][0] + MINUTE <= ts:
+                        batch.append(rows[i])
+                        i += 1
+                    cursors[m] = i
+                    if batch:
+                        existing = d.get("candles_1m")
+                        if isinstance(existing, dict) and existing.get("symbol") == d.get("symbol"):
+                            batch = list(existing.get("points") or []) + batch
+                        d["candles_1m"] = {
+                            "source": "Hyperliquid candleSnapshot 1m",
+                            "symbol": d.get("symbol"),
+                            "columns": ["open_time_ms", "open", "high", "low", "close"],
+                            "points": batch,
+                        }
+                        attached += len(batch)
+
+                e.process(rec)
+                batch_events = e.state["pending_events"]
+                for ev in batch_events:
+                    ledger.write(json.dumps(ev, separators=(",", ":"), allow_nan=False) + "\n")
+                    events.append(ev)
+                    details = ev.get("details") or {}
+                    kind = ev["event"]
+                    m = ev.get("market")
+                    if ev.get("mode") != "PAPER":
+                        violation(f"Non-paper ledger event at {ev['time']}")
+                    if kind == "RULE_VIOLATION":
+                        violation(f"Rule violation at {ev['time']}: {ev['reason']}")
+                    if kind == "IDEA":
+                        ideas[details.get("idea_id")] = ev
+                    elif kind == "TICKET":
+                        t = details.get("ticket") or {}
+                        tickets[t.get("ticket_id")] = t
+                    elif kind == "OPEN":
+                        tid = details.get("trade_id")
+                        t = tickets.get(tid)
+                        if not t:
+                            violation(f"Open without BANKER ticket at {ev['time']}")
+                            continue
+                        expected = [MARKETS[m][0], "GUARD", "JUDGE", "BANKER"]
+                        if t.get("pipeline") != expected:
+                            violation(f"Rule #5: invalid pipeline for {tid}")
+                        if m in active:
+                            violation(f"Rules #1/#3: duplicate position in {m}")
+                        if not e.feed.watched(m, ts):
+                            violation(f"Rule #4: entry before 60-minute watch in {m}")
+                        if ts < cooldowns.get(m, 0) or t.get("revenge"):
+                            violation(f"Rule #6: prohibited entry in {m}")
+                        if last_closed and last_closed["net_pnl"] < 0 and t["leverage"] > last_closed["leverage"] + 1e-9:
+                            violation(f"Rule #6: leverage increased after loss in {m}")
+                        if not 0 < t["leverage"] <= min(10.0, cfg["max_leverage"]) + 1e-9:
+                            violation(f"Leverage limit violated in {m}")
+                        if t["notional_size"] <= 0:
+                            violation(f"Nonpositive order size in {m}")
+                        calc = t.get("expectancy") or {}
+                        if num(calc.get("E_net")) is None or calc["E_net"] <= 0:
+                            violation(f"Entry without positive net expectancy in {m}")
+                        if cfg["max_risk_pct"] is not None and t["notional_size"] * cfg["stop_pct"] > t["balance"] * cfg["max_risk_pct"] / 100 + 1e-7:
+                            violation(f"Percentage risk limit violated in {m}")
+                        if cfg["max_risk_dollars"] > 0:
+                            loss = t["notional_size"] * (cfg["stop_pct"] + cost_breakdown(cfg)["loss_total_cost"])
+                            if loss > cfg["max_risk_dollars"] + 1e-7:
+                                violation(f"Dollar risk limit violated in {m}")
+                        if not same(t["stop_price"], t["entry_price"] * (1 - cfg["stop_pct"])):
+                            violation(f"Rule #2: incorrect initial stop in {m}")
+                        active[m] = {"trade_id": tid, "stop": t["stop_price"], "quantity": t["quantity"]}
+                    elif kind in ("STOP_OUT", "TAKE_PROFIT"):
+                        a = active.get(m)
+                        if not a or a["trade_id"] != details.get("trade_id"):
+                            violation(f"Exit without matching position in {m}")
+                        elif kind == "STOP_OUT" and not same(details.get("price"), a["stop"]):
+                            violation(f"Rule #2: stop exit differs from fixed stop in {m}")
+                    elif kind == "TRADE_CLOSED":
+                        active.pop(m, None)
+                        if e.state["closed_trades"]:
+                            last_closed = e.state["closed_trades"][-1]
+                            if last_closed["net_pnl"] < -1e-10 or details.get("cooldown_until"):
+                                until = parse_ms(details.get("cooldown_until"))
+                                if until is not None:
+                                    cooldowns[m] = until
+
+                e.state["pending_events"] = []
+                positions = e.state["open_positions"]
+                if set(positions) != set(active):
+                    violation(f"Position accounting mismatch at {iso(ts)}")
+                for m, pos in positions.items():
+                    a = active.get(m)
+                    if a and (
+                        pos["trade_id"] != a["trade_id"]
+                        or not same(pos["stop_price"], a["stop"])
+                        or not same(pos["original_stop_price"], a["stop"])
+                        or not same(e.state["fixed_stops"].get(pos["trade_id"]), a["stop"])
+                    ):
+                        violation(f"Rule #2: stop or position changed in {m}")
+                    if a and pos["remaining_quantity"] > a["quantity"] + 1e-9:
+                        violation(f"Rule #1: position size increased in {m}")
+
+            e.save()
+            atomic_json(state_path, e.state)
+
+        s = e.state
+        c = s["counters"]
+        expected_cash = s["starting_balance"] + s["gross_realized_pnl"] - s["fees_paid"] - s.get("slippage_paid", 0.0)
+        if not math.isclose(s["cash"], expected_cash, rel_tol=1e-9, abs_tol=1e-7):
+            violation("Cash does not reconcile with gross PnL, fees, and slippage")
+        if c["total_ideas"] != c["kills"] + c["trades"]:
+            # An execution alert can prevent a ticket from opening.
+            rejected = sum(1 for ev in events if ev["event"] == "BOSS_ALERT" and ev["stage"] == "SNIPER"
+                           and (ev.get("details") or {}).get("ticket_id"))
+            if c["total_ideas"] != c["kills"] + c["trades"] + rejected:
+                violation("Idea, kill, and trade counts do not reconcile")
+        if e.feed.errors:
+            violation(f"Feed parse errors: {e.feed.errors}")
+
+        kills = {name: 0 for name in ("GUARD", "JUDGE", "BANKER", "SNIPER")}
+        for ev in events:
+            if ev["event"] == "KILL":
+                kills[ev["stage"]] = kills.get(ev["stage"], 0) + 1
+
+        def exits(kind, intrabar=None):
+            count = 0
+            for ev in events:
+                if ev["event"] != kind:
+                    continue
+                source = ((ev.get("details") or {}).get("trigger") or {}).get("source")
+                is_candle = source in ("candle_1m", "backfill")
+                if intrabar is None or intrabar == is_candle:
+                    count += 1
+            return count
+
+        report = {
+            "passed": not violations,
+            "mode": "PAPER",
+            "isolated_state": True,
+            "cycles": len(records),
+            "start": iso(records[0]["timestamp_ms"]),
+            "end": iso(records[-1]["timestamp_ms"]),
+            "external_candles_attached": attached,
+            "external_candles_loaded": sum(len(b["candles"]) for b in external.values()),
+            "ideas": c["total_ideas"],
+            "kills": c["kills"],
+            "kills_by_stage": kills,
+            "guard_fee_adjusted_kills": sum(
+                1 for ev in events if ev["event"] == "KILL" and ev["stage"] == "GUARD"
+                and (ev.get("details") or {}).get("kill_code") == "NONPOSITIVE_NET_EXPECTANCY"
+            ),
+            "guard_gross_expectancy_kills": sum(
+                1 for ev in events if ev["event"] == "KILL" and ev["stage"] == "GUARD"
+                and (ev.get("details") or {}).get("kill_code") == "NONPOSITIVE_GROSS_EXPECTANCY"
+            ),
+            "judge_kills": kills["JUDGE"],
+            "trades": c["trades"],
+            "closed_trades": len(s["closed_trades"]),
+            "open_positions": len(s["open_positions"]),
+            "wins": c["wins"],
+            "losses": c["losses"],
+            "breakeven": c["breakeven"],
+            "stops": exits("STOP_OUT"),
+            "intrabar_stops": exits("STOP_OUT", True),
+            "take_profit_tranches": exits("TAKE_PROFIT"),
+            "intrabar_take_profit_tranches": exits("TAKE_PROFIT", True),
+            "starting_balance": s["starting_balance"],
+            "ending_equity": s["equity"],
+            "net_pnl": s["equity"] - s["starting_balance"],
+            "gross_realized_pnl": s["gross_realized_pnl"],
+            "unrealized_pnl": s["unrealized_pnl"],
+            "fees": s["fees_paid"],
+            "slippage": s.get("slippage_paid", 0.0),
+            "alerts": c["alerts"],
+            "monitor_gap_warnings": sum(1 for ev in events if ev["event"] == "MONITOR_GAP"),
+            "rule_violations": len(violations),
+            "violations": violations,
+            "risk_config": cfg,
+            "trade_details": [
+                {k: t.get(k) for k in ("market", "opened_at", "closed_at", "entry_price", "stop_price",
+                                      "leverage", "notional_size", "fees", "slippage", "net_pnl", "exit_reason")}
+                for t in s["closed_trades"]
+            ],
+            "open_position_details": [
+                {k: t.get(k) for k in ("market", "opened_at", "entry_price", "mark_price", "stop_price",
+                                      "leverage", "notional_size", "fees", "slippage", "unrealized_pnl")}
+                for t in s["open_positions"].values()
+            ],
+        }
+    return report
+
+
 def status_line(e):
     s = e.state
     parts = []
@@ -1507,20 +2115,45 @@ def main(argv=None):
     ap.add_argument("--feed", type=Path, default=FEED)
     ap.add_argument("--state", type=Path, default=STATE)
     ap.add_argument("--ledger", type=Path, default=LEDGER)
-    ap.add_argument("--replay", action="store_true", help="Read-only dry-run replay; writes no account files")
+    ap.add_argument("--replay", action="store_true", help="Historical replay in an isolated temporary account")
+    ap.add_argument("--candles", type=Path, default=None, help="Historical Hyperliquid 1-minute candles for --replay")
+    ap.add_argument("--report", type=Path, default=None, help="Save the --replay JSON report to this file")
     ap.add_argument("--mode", default="PAPER", help="Only PAPER is permitted")
+    ap.add_argument("--config", type=Path, default=None, help="Risk configuration JSON (default: risk_config.json in data directory)")
+    ap.add_argument("--max-leverage", type=float, default=None, help="Maximum leverage, default 10; cannot exceed 10")
+    ap.add_argument("--max-risk-dollars", type=float, default=None, help="Maximum dollar loss at stop including fees and slippage; 0 disables")
+    ap.add_argument("--max-risk-pct", type=str, default=None, help="Maximum percent of equity lost to stop, default 3.0; 'none' disables")
+    ap.add_argument("--stop-pct", type=float, default=None, help="Fixed stop distance as a fraction, default 0.003")
+    ap.add_argument("--taker-fee-bps", type=float, default=None, help="Taker fee per side in basis points, default 3.5")
+    ap.add_argument("--slippage-bps", type=float, default=None, help="Slippage per side in basis points, default 1.0")
     a = ap.parse_args(argv)
     try:
         assert_paper(a.mode)
-    except PermissionError as ex:
+        risk = load_risk_config(a.config, {k: getattr(a, k) for k in RISK_DEFAULTS})
+    except (PermissionError, ValueError, OSError) as ex:
         ap.error(str(ex))
     if not math.isfinite(a.interval) or a.interval <= 0:
         ap.error("--interval must be positive and finite")
     if a.replay:
-        e, events, n = replay_feed(a.feed, 1000.0 if a.starting_balance is None else a.starting_balance)
-        print(f"Read-only replay of {n} records; {len(events)} simulated events")
-        print(status_line(e))
-        return 0
+        if a.loop:
+            ap.error("--replay cannot be combined with --loop")
+        if a.report:
+            protected = {Path(x).resolve() for x in (a.feed, a.state, a.ledger, STATE, LEDGER, FEED, LOCK)}
+            if a.candles:
+                protected.add(a.candles.resolve())
+            if a.report.resolve() in protected:
+                ap.error("--report must not overwrite feed, candle, state, ledger, or lock files")
+        try:
+            report = historical_replay(a.feed, a.candles,
+                                       1000.0 if a.starting_balance is None else a.starting_balance, risk)
+        except (ValueError, OSError, RuntimeError) as ex:
+            ap.error(str(ex))
+        if a.report:
+            atomic_json(a.report, report)
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return 0 if report["passed"] else 1
+    if a.candles or a.report:
+        ap.error("--candles and --report require --replay")
 
     lock_path = LOCK if a.state.resolve() == STATE.resolve() else Path(str(a.state) + ".lock")
     with InstanceLock(lock_path):
@@ -1530,7 +2163,7 @@ def main(argv=None):
             if a.state.exists():
                 with a.state.open() as f:
                     starting = json.load(f)["starting_balance"]
-        e = Engine(a.feed, a.state, a.ledger, starting_balance=starting)
+        e = Engine(a.feed, a.state, a.ledger, starting_balance=starting, risk=risk)
         stopping = {"value": False}
 
         def stop(signum, frame):

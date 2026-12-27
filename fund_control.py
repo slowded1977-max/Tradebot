@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Start, stop, and report on the self-contained Termux paper fund."""
+"""Start, stop, and report on this project's own paper fund."""
 import argparse
 import fcntl
 import json
 import os
+import uuid
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import fund_watchdog as wd
 
-DATA = ROOT / "data"
+DATA = wd.BASE
+SESSION = "hl_fund"
+OWNER_OPTION = "@hl_fund_owner"
 
 
 def tmux(*args):
@@ -25,165 +27,178 @@ def tmux(*args):
     return subprocess.run(["tmux", *args], text=True, capture_output=True)
 
 
-def has_session(name):
+def has_session(name=SESSION):
     return tmux("has-session", "-t", "=" + name).returncode == 0
 
 
-def alive(pid):
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return stat[0] != "Z"
-    except (OSError, IndexError):
-        return False
+def session_file():
+    return DATA / "hl_fund_session.json"
 
 
-def proc_args(pid):
-    try:
-        return [x.decode(errors="replace") for x in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if x]
-    except OSError:
-        return []
-
-
-def descendants(pid):
-    parents = {}
-    for entry in Path("/proc").iterdir():
-        if entry.name.isdigit():
-            try:
-                stat = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-                parents[int(entry.name)] = int(stat[1])
-            except (OSError, ValueError, IndexError):
-                pass
-    found = {pid}
-    changed = True
-    while changed:
-        changed = False
-        for child, parent in parents.items():
-            if parent in found and child not in found:
-                found.add(child)
-                changed = True
-    return found
-
-
-def python_script(pid):
-    args = proc_args(pid)
-    if len(args) < 2 or not Path(args[0]).name.startswith("python"):
-        return None
-    rest = args[1:]
-    while rest and rest[0] in ("-u", "-B", "-S", "-E", "-s"):
-        rest = rest[1:]
-    if not rest or rest[0].startswith("-"):
-        return None
-    p = Path(rest[0])
-    if not p.is_absolute():
-        try:
-            p = Path(os.readlink(f"/proc/{pid}/cwd")) / p
-        except OSError:
-            return None
-    return p
-
-
-def targets(sessions):
-    """Find only this bundle's services and processes in the old named sessions."""
-    found = {}
-    for service in ("engine", "poller"):
-        for pid in wd.processes(service):
-            found[pid] = service
-
-    # The previous Termux package could also run its poller under nohup.
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        try:
-            if entry.stat().st_uid != os.getuid():
-                continue
-        except OSError:
-            continue
-        script = python_script(pid)
-        if script is not None and script.name == "hl_poller_termux.py" and alive(pid):
-            found[pid] = "legacy"
-
-    for name in sessions:
-        if not has_session(name):
-            continue
-        panes = tmux("list-panes", "-s", "-t", name, "-F", "#{pane_pid}")
-        for line in panes.stdout.splitlines():
-            if not line.strip().isdigit():
-                continue
-            for pid in descendants(int(line)):
-                script = python_script(pid)
-                if script is not None and script.name in (
-                    "hl_poller.py", "hl_poller_termux.py", "paper_fund_engine.py"
-                ) and alive(pid):
-                    if script.name == "paper_fund_engine.py":
-                        found.setdefault(pid, "engine")
-                    else:
-                        found.setdefault(pid, "legacy" if name == "hl_poller" else "poller")
-    found.pop(os.getpid(), None)
-    return found
-
-
-def terminate(group):
-    active = {pid: proc_args(pid) for pid in group if alive(pid)}
-    for pid in active:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        if not any(alive(pid) for pid in active):
-            return
-        time.sleep(0.2)
-    for pid, original in active.items():
-        if alive(pid) and proc_args(pid) == original:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-    time.sleep(0.2)
-
-
-def stop_all(include_legacy=True):
-    sessions = ["hl_poller", "hl_fund"] if include_legacy else ["hl_fund"]
-    found = targets(sessions)
-
-    ancestors = set()
-    pid = os.getpid()
-    while pid > 1 and pid not in ancestors:
-        ancestors.add(pid)
-        try:
-            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
-            break
-    for name in sessions:
-        if has_session(name):
-            panes = tmux("list-panes", "-s", "-t", name, "-F", "#{pane_pid}")
-            for line in panes.stdout.splitlines():
-                if line.strip().isdigit() and int(line) in ancestors:
-                    raise SystemExit(f"Run this command from a separate Termux shell, outside tmux session {name}.")
-
-    # Stop the consumer first, then the poller so it can persist its trade cache.
-    terminate([pid for pid, kind in found.items() if kind == "engine"])
-    terminate([pid for pid, kind in found.items() if kind != "engine"])
-    for name in sessions:
-        if has_session(name):
-            result = tmux("kill-session", "-t", "=" + name)
-            if result.returncode and has_session(name):
-                raise SystemExit(f"Could not stop tmux session {name}: {result.stderr.strip()}")
-    remaining = [pid for s in wd.SERVICES for pid in wd.processes(s)]
-    if remaining:
-        raise SystemExit(f"Some paper fund processes are still running: {remaining}")
+def python_for(service):
+    if wd.PYTHON and Path(wd.PYTHON).exists():
+        return wd.PYTHON
+    return sys.executable
 
 
 def service_command(service):
     cfg = wd.SERVICES[service]
-    argv = [sys.executable, "-u", str(ROOT / cfg["script"]), *cfg["args"]]
+    argv = [python_for(service), "-u", str(ROOT / cfg["script"]), *cfg["args"]]
     log = str(DATA / cfg["log"])
     return (
         f"cd {shlex.quote(str(ROOT))} && exec {shlex.join(argv)} "
         f">> {shlex.quote(log)} 2>&1"
     )
+
+
+def session_info():
+    if not has_session(SESSION):
+        return None
+    result = tmux("display-message", "-p", "-t", "=" + SESSION + ":",
+                  "#{session_id}|#{session_created}|#{session_name}|#{" + OWNER_OPTION + "}")
+    if result.returncode:
+        raise SystemExit("Could not inspect tmux session hl_fund; leaving it untouched.")
+    parts = result.stdout.strip().split("|", 3)
+    if len(parts) != 4 or parts[2] != SESSION:
+        raise SystemExit("Could not verify tmux session hl_fund; leaving it untouched.")
+    sid, created, _, owner = parts
+    panes_result = tmux("list-panes", "-s", "-t", sid, "-F",
+                        "#{pane_id}|#{pane_pid}|#{pane_current_path}|#{pane_dead}")
+    if panes_result.returncode:
+        raise SystemExit("Could not inspect tmux panes; leaving hl_fund untouched.")
+    panes = []
+    for line in panes_result.stdout.splitlines():
+        fields = line.split("|", 3)
+        if len(fields) == 4:
+            panes.append({"id": fields[0], "pid": int(fields[1]) if fields[1].isdigit() else None,
+                          "path": fields[2], "dead": fields[3] == "1"})
+    return {"id": sid, "created": created, "owner": owner, "panes": panes}
+
+
+def pane_service(pane):
+    pid = pane["pid"]
+    if pid is None:
+        return None
+    for service in wd.SERVICES:
+        if pid in wd.recorded_pids(service) and wd.matches(pid, service):
+            return service
+    return None
+
+
+def verify_session(info):
+    """Return True only if hl_fund and every pane belong to this project."""
+    if info is None:
+        return True
+    root = str(ROOT)
+    if info["owner"]:
+        if info["owner"] != root:
+            return False
+    else:
+        # Upgrade path for a session created before ownership markers existed.
+        # Every pane must be a verified service recorded by this project.
+        if not info["panes"] or not all(pane_service(p) for p in info["panes"]):
+            return False
+
+    saved = load(session_file())
+    saved_panes = set()
+    if isinstance(saved, dict) and saved.get("root") == root and saved.get("id") == info["id"] \
+            and saved.get("created") == info["created"]:
+        saved_panes = set(saved.get("panes", {}).values())
+
+    for pane in info["panes"]:
+        if pane_service(pane):
+            continue
+        # A pane recorded at creation is ours if its service has exited, but
+        # never close a pane that now runs an unrelated live process.
+        if pane["id"] in saved_panes:
+            if pane["dead"]:
+                continue
+            pid = pane["pid"]
+            if pid is not None and wd.proc_info(pid) is None:
+                continue
+            # The service may still be starting and not yet have written its PID.
+            # Do not assume ownership of an unrecorded live process.
+        return False
+    return True
+
+
+def ancestors():
+    result = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in result:
+        result.add(pid)
+        info = None
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            try:
+                out = subprocess.run(["ps", "-p", str(pid), "-o", "ppid="], text=True,
+                                     capture_output=True, timeout=5).stdout.strip()
+                pid = int(out)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                break
+    return result
+
+
+def preflight():
+    for service in wd.SERVICES:
+        wd.adopt_legacy(service)
+    info = session_info()
+    if not verify_session(info):
+        raise SystemExit("tmux session 'hl_fund' is not exclusively owned by this project; "
+                         "leaving that session and all processes untouched.")
+    for service in wd.SERVICES:
+        unknown = set(wd.processes(service)) - set(wd.owned(service))
+        if unknown:
+            raise SystemExit(f"Unrecorded {service} process(es) {sorted(unknown)}; refusing to stop or duplicate them.")
+    if info:
+        chain = ancestors()
+        if any(p["pid"] in chain for p in info["panes"]):
+            raise SystemExit("Run this command from a separate shell, outside tmux session hl_fund.")
+    return info
+
+
+def stop_all():
+    info = preflight()
+    try:
+        # Stop the consumer first, then the poller so it can persist its trade cache.
+        wd.stop("engine")
+        wd.stop("poller")
+    except RuntimeError as ex:
+        raise SystemExit(str(ex))
+
+    # Services normally close their own panes when they exit. Remove only
+    # remaining panes that were verified before shutdown.
+    if info:
+        deadline = time.monotonic() + 3
+        while has_session(SESSION) and time.monotonic() < deadline:
+            time.sleep(0.1)
+    if info and has_session(SESSION):
+        current = session_info()
+        if current and current["id"] == info["id"] and current["created"] == info["created"]:
+            original = {p["id"] for p in info["panes"]}
+            for pane in current["panes"]:
+                if pane["id"] not in original:
+                    raise SystemExit("tmux session hl_fund changed; leaving remaining panes untouched.")
+                pid = pane["pid"]
+                if not pane["dead"] and pid is not None and wd.proc_info(pid) is not None:
+                    raise SystemExit("tmux pane hl_fund still has a live process; leaving it untouched.")
+                tmux("kill-pane", "-t", pane["id"])
+    try:
+        saved = load(session_file())
+        if isinstance(saved, dict) and saved.get("root") == str(ROOT):
+            session_file().unlink()
+    except FileNotFoundError:
+        pass
+
+
+def save_session(info):
+    DATA.mkdir(parents=True, exist_ok=True)
+    path = session_file()
+    tmp = path.with_name("." + path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(info, indent=2) + "\n")
+    os.replace(tmp, path)
+
 
 
 def load(path):
@@ -251,13 +266,16 @@ def status():
           f"Wins: {c.get('wins', 0)} | Losses: {c.get('losses', 0)}")
 
 
+
+
+
 def start(wait_seconds):
     if sys.version_info < (3, 11):
         raise SystemExit("Python 3.11 or newer is required (Termux Python 3.14 is supported).")
     if not shutil.which("tmux"):
         raise SystemExit("tmux is missing. Install it with: pkg install -y tmux")
     DATA.mkdir(parents=True, exist_ok=True)
-    stop_all(include_legacy=True)
+    stop_all()
     if shutil.which("termux-wake-lock"):
         try:
             subprocess.run(["termux-wake-lock"], check=False, timeout=10)
@@ -265,15 +283,70 @@ def start(wait_seconds):
             print(f"Warning: could not acquire Termux wake lock: {e}", file=sys.stderr)
 
     started = time.time()
-    result = tmux("new-session", "-d", "-s", "hl_fund", "-n", "poller",
-                  "-c", str(ROOT), service_command("poller"))
-    if result.returncode:
-        raise SystemExit("Could not start poller: " + result.stderr.strip())
-    result = tmux("new-window", "-d", "-t", "=hl_fund:", "-n", "engine",
-                  "-c", str(ROOT), service_command("engine"))
-    if result.returncode:
-        stop_all(include_legacy=False)
-        raise SystemExit("Could not start paper engine: " + result.stderr.strip())
+    gate = DATA / (".start-gate-" + uuid.uuid4().hex)
+    fmt = "#{session_id}|#{session_created}|#{pane_id}|#{pane_pid}"
+
+    def gated(service):
+        # Wait until the controller has recorded ownership of this pane.
+        cfg = wd.SERVICES[service]
+        argv = [python_for(service), "-u", str(ROOT / cfg["script"]), *cfg["args"]]
+        code = (
+            "import os,sys,time\n"
+            "gate,log=sys.argv[1],sys.argv[2]\n"
+            "deadline=time.time()+30\n"
+            "while not os.path.exists(gate):\n"
+            " if time.time()>deadline: sys.exit(1)\n"
+            " time.sleep(0.05)\n"
+            "open(gate+'.'+str(os.getpid()),'w').close()\n"
+            "fd=os.open(log,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o644)\n"
+            "os.dup2(fd,1)\n"
+            "os.dup2(fd,2)\n"
+            "os.close(fd)\n"
+            "os.execv(sys.argv[3],sys.argv[3:])\n"
+        )
+        return shlex.join([python_for(service), "-c", code, str(gate), str(DATA / cfg["log"]), *argv])
+
+    saved = None
+    try:
+        result = tmux("new-session", "-d", "-P", "-F", fmt, "-s", SESSION, "-n", "poller",
+                      "-c", str(ROOT), gated("poller"))
+        if result.returncode:
+            raise SystemExit("Could not start poller: " + result.stderr.strip())
+        sid, created, pane, pid = result.stdout.strip().split("|")
+        saved = {"root": str(ROOT), "id": sid, "created": created, "panes": {"poller": pane}}
+        save_session(saved)
+        marked = tmux("set-option", "-t", sid, OWNER_OPTION, str(ROOT))
+        if marked.returncode:
+            raise SystemExit("Could not mark tmux session ownership: " + marked.stderr.strip())
+        wd.write_pid("poller", int(pid))
+
+        result = tmux("new-window", "-d", "-P", "-F", fmt, "-t", sid + ":", "-n", "engine",
+                      "-c", str(ROOT), gated("engine"))
+        if result.returncode:
+            # The first pane is still behind the gate; remove only the panes we created.
+            tmux("kill-pane", "-t", pane)
+            raise SystemExit("Could not start paper engine: " + result.stderr.strip())
+        _, _, engine_pane, engine_pid = result.stdout.strip().split("|")
+        saved["panes"]["engine"] = engine_pane
+        save_session(saved)
+        wd.write_pid("engine", int(engine_pid))
+        gate.touch()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if all(wd.owned(s) for s in wd.SERVICES):
+                break
+            time.sleep(0.05)
+    finally:
+        if gate.exists():
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                acks = list(DATA.glob(gate.name + ".*"))
+                if len(acks) >= 2:
+                    break
+                time.sleep(0.05)
+            gate.unlink()
+            for ack in DATA.glob(gate.name + ".*"):
+                ack.unlink()
 
     print("Started read-only poller and paper engine in tmux session 'hl_fund'.", flush=True)
     print("Waiting for the first live poll and paper cycle...", flush=True)
@@ -290,7 +363,7 @@ def start(wait_seconds):
             and runtime.get("status") == "running"
         ):
             break
-        if time.time() - started > 5 and not has_session("hl_fund"):
+        if time.time() - started > 5 and not has_session(SESSION):
             break
         time.sleep(1)
     status()
@@ -320,15 +393,20 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("Another start or stop command is already running.")
-        if a.action == "start":
-            return start(max(0, a.wait))
-        stop_all(include_legacy=False)
+        with (DATA / "fund_watchdog.lock").open("a+") as watchdog_lock:
+            try:
+                fcntl.flock(watchdog_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit("A watchdog operation is running; try again shortly.")
+            if a.action == "start":
+                return start(max(0, a.wait))
+            stop_all()
         if shutil.which("termux-wake-unlock"):
             try:
                 subprocess.run(["termux-wake-unlock"], check=False, timeout=10)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        print("Stopped tmux session 'hl_fund'. Paper account and trade history are saved in data/.")
+        print("Stopped this project's paper fund. Paper account and trade history are saved.")
         return 0
 
 
